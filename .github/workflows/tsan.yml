@@ -1,0 +1,45 @@
+name: tsan
+on: workflow_dispatch
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        patched: ["no", "yes"]
+    steps:
+      - uses: actions/checkout@v4
+      - name: deps
+        run: sudo apt-get update && sudo apt-get install -y build-essential libssl-dev zlib1g-dev libffi-dev
+      - name: fetch cpython
+        run: git clone https://github.com/python/cpython.git cpy && cd cpy && git checkout c76d734
+      - name: patch
+        env:
+          PATCHED: ${{ matrix.patched }}
+        run: |
+          cd cpy
+          if [ "$PATCHED" = yes ]; then git apply ../163189.patch; fi
+          git status --short
+      - name: build
+        run: |
+          cd cpy
+          ./configure --disable-gil --with-thread-sanitizer --with-pydebug >/dev/null
+          make -j4 >/dev/null 2>build.err || (tail -30 build.err; exit 1)
+      - name: run
+        env:
+          PATCHED: ${{ matrix.patched }}
+          TSAN_OPTIONS: "halt_on_error=0 suppressions=/dev/null"
+        run: |
+          mkdir -p out
+          for r in repro163189.py repro163189-sizeof.py; do
+            for i in 1 2 3; do
+              timeout 900 ./cpy/python $r > out/$r.$i.out 2> out/$r.$i.err; echo "exit=$?" >> out/$r.$i.out
+              echo "$r run $i: $(tail -1 out/$r.$i.out) tsan_warnings=$(grep -c 'WARNING: ThreadSanitizer' out/$r.$i.err)"
+            done
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: out-${{ matrix.patched }}
+          path: out

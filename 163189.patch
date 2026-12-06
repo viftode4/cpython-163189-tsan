@@ -1,0 +1,211 @@
+diff --git a/Lib/test/test_free_threading/test_pickle.py b/Lib/test/test_free_threading/test_pickle.py
+index 45ea1bf..4175379 100644
+--- a/Lib/test/test_free_threading/test_pickle.py
++++ b/Lib/test/test_free_threading/test_pickle.py
+@@ -74,5 +74,35 @@ def mutator():
+         with threading_helper.start_threads(threads):
+             pass
+ 
++    def test_pickler_memo_concurrent_dump_and_mutation(self):
++        # gh-163189: Pickler.dump() racing with the memo setter and
++        # PicklerMemoProxy.clear()/copy() freed the memo table in use.
++        import io
++        items = [[i, f"item_{i}"] for i in range(60)]
++        for _ in range(5):
++            p = pickle.Pickler(io.BytesIO(), protocol=4)
++            proxy = p.memo
++            barrier = threading.Barrier(4)
++
++            def worker(tid):
++                barrier.wait()
++                for _ in range(25):
++                    try:
++                        if tid == 0:
++                            p.dump(items)
++                        elif tid == 1:
++                            proxy.copy()
++                        elif tid == 2:
++                            proxy.clear()
++                        else:
++                            p.memo = {0: (0, items[0])}
++                    except RuntimeError:
++                        pass
++
++            threads = [threading.Thread(target=worker, args=(i,))
++                       for i in range(4)]
++            with threading_helper.start_threads(threads):
++                pass
++
+ if __name__ == "__main__":
+     unittest.main()
+diff --git a/Modules/_pickle.c b/Modules/_pickle.c
+index 6c9e97e..685e1a8 100644
+--- a/Modules/_pickle.c
++++ b/Modules/_pickle.c
+@@ -5077,6 +5077,7 @@ dump(PickleState *state, PicklerObject *self, PyObject *obj)
+ 
+ /*[clinic input]
+ 
++@critical_section
+ _pickle.Pickler.clear_memo
+ 
+ Clears the pickler's "memo".
+@@ -5089,7 +5090,7 @@ re-using picklers.
+ 
+ static PyObject *
+ _pickle_Pickler_clear_memo_impl(PicklerObject *self)
+-/*[clinic end generated code: output=8665c8658aaa094b input=01bdad52f3d93e56]*/
++/*[clinic end generated code: output=8665c8658aaa094b input=8c6298b982d90fc6]*/
+ {
+     if (self->memo)
+         PyMemoTable_Clear(self->memo);
+@@ -5100,6 +5101,7 @@ _pickle_Pickler_clear_memo_impl(PicklerObject *self)
+ 
+ /*[clinic input]
+ 
++@critical_section
+ _pickle.Pickler.dump
+ 
+   cls: defining_class
+@@ -5112,7 +5114,7 @@ Write a pickled representation of the given object to the open file.
+ static PyObject *
+ _pickle_Pickler_dump_impl(PicklerObject *self, PyTypeObject *cls,
+                           PyObject *obj)
+-/*[clinic end generated code: output=952cf7f68b1445bb input=f949d84151983594]*/
++/*[clinic end generated code: output=952cf7f68b1445bb input=63dffa65ce441ade]*/
+ {
+     PickleState *st = _Pickle_GetStateByClass(cls);
+     /* Check whether the Pickler was initialized correctly (issue3664).
+@@ -5354,27 +5356,22 @@ static PyObject *
+ _pickle_PicklerMemoProxy_clear_impl(PicklerMemoProxyObject *self)
+ /*[clinic end generated code: output=5fb9370d48ae8b05 input=ccc186dacd0f1405]*/
+ {
++    Py_BEGIN_CRITICAL_SECTION(self->pickler);
+     if (self->pickler->memo)
+         PyMemoTable_Clear(self->pickler->memo);
++    Py_END_CRITICAL_SECTION();
+     Py_RETURN_NONE;
+ }
+ 
+-/*[clinic input]
+-_pickle.PicklerMemoProxy.copy
+-
+-Copy the memo to a new object.
+-[clinic start generated code]*/
+-
+ static PyObject *
+-_pickle_PicklerMemoProxy_copy_impl(PicklerMemoProxyObject *self)
+-/*[clinic end generated code: output=bb83a919d29225ef input=b73043485ac30b36]*/
++picklermemoproxy_copy_lock_held(PicklerObject *pickler)
+ {
+     PyMemoTable *memo;
+     PyObject *new_memo = PyDict_New();
+     if (new_memo == NULL)
+         return NULL;
+ 
+-    memo = self->pickler->memo;
++    memo = pickler->memo;
+     for (size_t i = 0; i < memo->mt_allocated; ++i) {
+         PyMemoEntry entry = memo->mt_table[i];
+         if (entry.me_key != NULL) {
+@@ -5402,6 +5399,23 @@ _pickle_PicklerMemoProxy_copy_impl(PicklerMemoProxyObject *self)
+     return NULL;
+ }
+ 
++/*[clinic input]
++_pickle.PicklerMemoProxy.copy
++
++Copy the memo to a new object.
++[clinic start generated code]*/
++
++static PyObject *
++_pickle_PicklerMemoProxy_copy_impl(PicklerMemoProxyObject *self)
++/*[clinic end generated code: output=bb83a919d29225ef input=b73043485ac30b36]*/
++{
++    PyObject *res;
++    Py_BEGIN_CRITICAL_SECTION(self->pickler);
++    res = picklermemoproxy_copy_lock_held(self->pickler);
++    Py_END_CRITICAL_SECTION();
++    return res;
++}
++
+ /*[clinic input]
+ _pickle.PicklerMemoProxy.__reduce__
+ 
+@@ -5502,7 +5516,7 @@ Pickler_get_memo(PyObject *op, void *Py_UNUSED(closure))
+ }
+ 
+ static int
+-Pickler_set_memo(PyObject *op, PyObject *obj, void *Py_UNUSED(closure))
++Pickler_set_memo_lock_held(PyObject *op, PyObject *obj)
+ {
+     PyMemoTable *new_memo = NULL;
+     PicklerObject *self = PicklerObject_CAST(op);
+@@ -5565,6 +5579,24 @@ Pickler_set_memo(PyObject *op, PyObject *obj, void *Py_UNUSED(closure))
+     return -1;
+ }
+ 
++static int
++Pickler_set_memo(PyObject *op, PyObject *obj, void *Py_UNUSED(closure))
++{
++    int res;
++    if (obj != NULL && Py_IS_TYPE(obj, _Pickle_FindStateByType(Py_TYPE(op))->PicklerMemoProxyType)) {
++        PyObject *other = (PyObject *)((PicklerMemoProxyObject *)obj)->pickler;
++        Py_BEGIN_CRITICAL_SECTION2(op, other);
++        res = Pickler_set_memo_lock_held(op, obj);
++        Py_END_CRITICAL_SECTION2();
++    }
++    else {
++        Py_BEGIN_CRITICAL_SECTION(op);
++        res = Pickler_set_memo_lock_held(op, obj);
++        Py_END_CRITICAL_SECTION();
++    }
++    return res;
++}
++
+ static PyObject *
+ Pickler_getattr(PyObject *self, PyObject *name)
+ {
+diff --git a/Modules/clinic/_pickle.c.h b/Modules/clinic/_pickle.c.h
+index ae94e4c..7a7226d 100644
+--- a/Modules/clinic/_pickle.c.h
++++ b/Modules/clinic/_pickle.c.h
+@@ -6,6 +6,7 @@ preserve
+ #  include "pycore_gc.h"          // PyGC_Head
+ #  include "pycore_runtime.h"     // _Py_ID()
+ #endif
++#include "pycore_critical_section.h"// Py_BEGIN_CRITICAL_SECTION()
+ #include "pycore_modsupport.h"    // _PyArg_CheckPositional()
+ #include "pycore_unicodeobject.h" // _PyUnicode_AsUTF8NoNUL()
+ 
+@@ -29,7 +30,13 @@ _pickle_Pickler_clear_memo_impl(PicklerObject *self);
+ static PyObject *
+ _pickle_Pickler_clear_memo(PyObject *self, PyObject *Py_UNUSED(ignored))
+ {
+-    return _pickle_Pickler_clear_memo_impl((PicklerObject *)self);
++    PyObject *return_value = NULL;
++
++    Py_BEGIN_CRITICAL_SECTION(self);
++    return_value = _pickle_Pickler_clear_memo_impl((PicklerObject *)self);
++    Py_END_CRITICAL_SECTION();
++
++    return return_value;
+ }
+ 
+ PyDoc_STRVAR(_pickle_Pickler_dump__doc__,
+@@ -58,7 +65,9 @@ _pickle_Pickler_dump(PyObject *self, PyTypeObject *cls, PyObject *const *args, P
+         goto exit;
+     }
+     obj = args[0];
++    Py_BEGIN_CRITICAL_SECTION(self);
+     return_value = _pickle_Pickler_dump_impl((PicklerObject *)self, cls, obj);
++    Py_END_CRITICAL_SECTION();
+ 
+ exit:
+     return return_value;
+@@ -1030,4 +1039,4 @@ skip_optional_kwonly:
+ exit:
+     return return_value;
+ }
+-/*[clinic end generated code: output=df810fb55415996f input=a9049054013a1b77]*/
++/*[clinic end generated code: output=f288e1f26624656a input=a9049054013a1b77]*/
