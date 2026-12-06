@@ -31,6 +31,7 @@ jobs:
           PATCHED: ${{ matrix.patched }}
           TSAN_OPTIONS: "halt_on_error=0 suppressions=/dev/null"
         run: |
+          set +e
           mkdir -p out
           for r in repro163189.py repro163189-sizeof.py; do
             for i in 1 2 3; do
@@ -38,6 +39,11 @@ jobs:
               echo "$r run $i: $(tail -1 out/$r.$i.out) tsan_warnings=$(grep -c 'WARNING: ThreadSanitizer' out/$r.$i.err)"
             done
           done
+      - name: regrtest
+        run: |
+          set +e
+          ./cpy/python -m test test_free_threading.test_pickle test_pickle -v > out/regrtest.out 2>&1
+          echo "regrtest exit=$?"; tail -5 out/regrtest.out
       - uses: actions/upload-artifact@v4
         if: always()
         with:

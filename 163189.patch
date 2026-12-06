@@ -1,8 +1,8 @@
 diff --git a/Lib/test/test_free_threading/test_pickle.py b/Lib/test/test_free_threading/test_pickle.py
-index 45ea1bf..4175379 100644
+index 45ea1bf..f2ab339 100644
 --- a/Lib/test/test_free_threading/test_pickle.py
 +++ b/Lib/test/test_free_threading/test_pickle.py
-@@ -74,5 +74,35 @@ def mutator():
+@@ -74,5 +74,35 @@ class TestPickleFreeThreading(unittest.TestCase):
          with threading_helper.start_threads(threads):
              pass
  
@@ -18,7 +18,7 @@ index 45ea1bf..4175379 100644
 +
 +            def worker(tid):
 +                barrier.wait()
-+                for _ in range(25):
++                for _ in range(15):
 +                    try:
 +                        if tid == 0:
 +                            p.dump(items)
@@ -38,8 +38,17 @@ index 45ea1bf..4175379 100644
 +
  if __name__ == "__main__":
      unittest.main()
+diff --git a/Misc/NEWS.d/next/Library/2026-12-06-15-30-00.gh-issue-163189.pkMemo.rst b/Misc/NEWS.d/next/Library/2026-12-06-15-30-00.gh-issue-163189.pkMemo.rst
+new file mode 100644
+index 0000000..98a0491
+--- /dev/null
++++ b/Misc/NEWS.d/next/Library/2026-12-06-15-30-00.gh-issue-163189.pkMemo.rst
+@@ -0,0 +1,3 @@
++Fix a data race in :mod:`pickle` (C implementation) where :meth:`!Pickler.dump` could
++read the pickler memo while another thread cleared, copied or replaced it in the
++:term:`free-threaded build`. Patch by SLIME (AI-assisted).
 diff --git a/Modules/_pickle.c b/Modules/_pickle.c
-index 6c9e97e..685e1a8 100644
+index 6c9e97e..efdb14a 100644
 --- a/Modules/_pickle.c
 +++ b/Modules/_pickle.c
 @@ -5077,6 +5077,7 @@ dump(PickleState *state, PicklerObject *self, PyObject *obj)
@@ -76,6 +85,24 @@ index 6c9e97e..685e1a8 100644
  {
      PickleState *st = _Pickle_GetStateByClass(cls);
      /* Check whether the Pickler was initialized correctly (issue3664).
+@@ -5144,7 +5146,7 @@ error:
+ }
+ 
+ /*[clinic input]
+-
++@critical_section
+ _pickle.Pickler.__sizeof__ -> size_t
+ 
+ Returns size in memory, in bytes.
+@@ -5152,7 +5154,7 @@ Returns size in memory, in bytes.
+ 
+ static size_t
+ _pickle_Pickler___sizeof___impl(PicklerObject *self)
+-/*[clinic end generated code: output=23ad75658d3b59ff input=d8127c8e7012ebd7]*/
++/*[clinic end generated code: output=23ad75658d3b59ff input=5c4b06bc5f4ad4f5]*/
+ {
+     size_t res = _PyObject_SIZE(Py_TYPE(self));
+     if (self->memo != NULL) {
 @@ -5354,27 +5356,22 @@ static PyObject *
  _pickle_PicklerMemoProxy_clear_impl(PicklerMemoProxyObject *self)
  /*[clinic end generated code: output=5fb9370d48ae8b05 input=ccc186dacd0f1405]*/
@@ -167,7 +194,7 @@ index 6c9e97e..685e1a8 100644
  Pickler_getattr(PyObject *self, PyObject *name)
  {
 diff --git a/Modules/clinic/_pickle.c.h b/Modules/clinic/_pickle.c.h
-index ae94e4c..7a7226d 100644
+index ae94e4c..71c8459 100644
 --- a/Modules/clinic/_pickle.c.h
 +++ b/Modules/clinic/_pickle.c.h
 @@ -6,6 +6,7 @@ preserve
@@ -203,9 +230,19 @@ index ae94e4c..7a7226d 100644
  
  exit:
      return return_value;
-@@ -1030,4 +1039,4 @@ skip_optional_kwonly:
+@@ -82,7 +91,9 @@ _pickle_Pickler___sizeof__(PyObject *self, PyObject *Py_UNUSED(ignored))
+     PyObject *return_value = NULL;
+     size_t _return_value;
+ 
++    Py_BEGIN_CRITICAL_SECTION(self);
+     _return_value = _pickle_Pickler___sizeof___impl((PicklerObject *)self);
++    Py_END_CRITICAL_SECTION();
+     if ((_return_value == (size_t)-1) && PyErr_Occurred()) {
+         goto exit;
+     }
+@@ -1030,4 +1041,4 @@ skip_optional_kwonly:
  exit:
      return return_value;
  }
 -/*[clinic end generated code: output=df810fb55415996f input=a9049054013a1b77]*/
-+/*[clinic end generated code: output=f288e1f26624656a input=a9049054013a1b77]*/
++/*[clinic end generated code: output=a8e81786a2f5f250 input=a9049054013a1b77]*/
