@@ -1,0 +1,46 @@
+name: tsan-io
+on: workflow_dispatch
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        patched: ["no", "yes"]
+    steps:
+      - uses: actions/checkout@v4
+      - name: deps
+        run: sudo apt-get update && sudo apt-get install -y build-essential libssl-dev zlib1g-dev libffi-dev
+      - name: fetch cpython
+        run: git clone https://github.com/python/cpython.git cpy && cd cpy && git checkout d899016
+      - name: patch
+        env:
+          PATCHED: ${{ matrix.patched }}
+        run: |
+          cd cpy
+          if [ "$PATCHED" = yes ]; then git apply ../io/enter-buffered-recheck.patch; fi
+          git status --short
+      - name: build
+        run: |
+          cd cpy
+          ./configure --disable-gil --with-thread-sanitizer --with-pydebug >/dev/null
+          make -j4 >/dev/null 2>build.err || (tail -30 build.err; exit 1)
+      - name: run
+        env:
+          TSAN_OPTIONS: "halt_on_error=0 suppressions=/dev/null"
+        run: |
+          set +e
+          mkdir -p out
+          for spec in writer:detach,write reader:detach,read random:close,detach writer:close,detach writer:close,write random:close,write,read; do
+            for i in 1 2 3; do
+              n=$(echo $spec | tr ':,' '__')
+              timeout 300 ./cpy/python io/detach_close.py $spec 6 > out/$n.$i.out 2> out/$n.$i.err; echo "exit=$?" >> out/$n.$i.out
+              echo "$spec run $i: $(tail -1 out/$n.$i.out) tsan_warnings=$(grep -c 'WARNING: ThreadSanitizer' out/$n.$i.err)"
+            done
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: out-${{ matrix.patched }}
+          path: out

@@ -1,0 +1,34 @@
+--- a/Modules/_io/bufferedio.c
++++ b/Modules/_io/bufferedio.c
+@@ -332,7 +332,8 @@
+ #define ENTER_BUFFERED(self) \
+     ( (PyThread_acquire_lock(self->lock, 0) ? \
+        1 : _enter_buffered_busy(self)) \
+-     && (self->owner = PyThread_get_thread_ident(), 1) )
++     && (self->owner = PyThread_get_thread_ident(), 1) \
++     && buffered_entered_ok(self) )
+ 
+ #define LEAVE_BUFFERED(self) \
+     do { \
+@@ -356,6 +357,21 @@
+     return -1;
+ }
+ 
++/* Run right after ENTER_BUFFERED() took the lock.  detach() clears self->raw
++   and self->ok while holding the lock, so a CHECK_INITIALIZED() made before
++   waiting for the lock may be stale (free-threaded builds: the other thread
++   really runs in that window).  Raise, with the lock released, if so. */
++static inline int
++buffered_entered_ok(buffered *self)
++{
++    if (self->ok > 0) {
++        return 1;
++    }
++    (void)buffered_check_initialized(self);
++    LEAVE_BUFFERED(self)
++    return 0;
++}
++
+ #define CHECK_INITIALIZED(self) \
+     if (buffered_check_initialized(self) < 0) { \
+         return NULL; \
